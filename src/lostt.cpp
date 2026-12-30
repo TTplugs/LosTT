@@ -7,8 +7,9 @@
 
 #define LOS_TT_URI "urn:ttlab:lv2:lostt"
 #define TWO_PI 6.28318530717958647692f
-#define MAX_DELAY 16384
-#define DELAY_MASK (MAX_DELAY - 1)
+// Durations in seconds. Event sequences use a shared 48 kHz reference clock.
+constexpr float kBrakeMin = .012f, kBrakeRange = 1.6f, kReturn = .012f;
+constexpr float kSnag = 2480.f/48000.f, kSide = .00008f;
 
 enum PortIndex {
     PORT_IN_L = 0,
@@ -110,8 +111,13 @@ typedef struct {
     float target[CTRL_COUNT];
     float smooth[CTRL_COUNT];
 
-    float delay_l[MAX_DELAY];
-    float delay_r[MAX_DELAY];
+    float *delay_l, *delay_r;
+    uint32_t size, center, limited, events, event_rng;
+    double clock, lag;
+    float brake_step, returning, snag_target, dry_hp_l, dry_hp_r, dry_lp_l, dry_lp_r;
+    float wow_c, flutter_c, snag_c, drop_c, recover_c, crack_c;
+    TapeProfile profile;
+    float last_model;
     uint32_t write_idx;
 
     float wow_value;
@@ -179,7 +185,7 @@ static inline float soft_sat(const float x) {
 }
 
 static inline float port_value(const float* p, const float fallback) {
-    return p ? *p : fallback;
+    return p && isfinite(*p) ? *p : fallback;
 }
 
 static inline float quantize01(float x) {
@@ -207,8 +213,9 @@ static inline float lerpf(const float a, const float b, const float t) {
     return a + (b - a) * t;
 }
 
-static inline uint32_t wrap_inc(const uint32_t i) {
-    return (i + 1u) & DELAY_MASK;
+static inline float random01(LosTT* s) {
+    s->event_rng = s->event_rng * 1664525u + 1013904223u;
+    return (s->event_rng >> 8) * (1.f / 16777216.f);
 }
 
 static inline float lcg_noise(LosTT* self) {
@@ -234,17 +241,52 @@ static inline float lp_process(float* state, const float x, const float coeff) {
     return *state;
 }
 
-static inline float read_delay(const float* buf, const uint32_t write_idx, float delay_samp) {
-    delay_samp = clampf(delay_samp, 0.0f, (float)(MAX_DELAY - 2));
-    float rp = (float)write_idx - delay_samp;
-    while (rp < 0.0f) {
-        rp += (float)MAX_DELAY;
+static inline float read_delay(LosTT* s, const float* buf, double delay) {
+    if (!(delay >= 0 && delay <= s->size-2)) {
+        ++s->limited;
+        delay = delay > 0 ? s->size-2 : 0;
     }
+    const uint32_t n = (uint32_t)delay;
+    const uint32_t j = s->write_idx >= n ? s->write_idx-n : s->size-(n-s->write_idx);
+    const uint32_t prev = j ? j-1 : s->size-1;
+    return sanitize(lerpf(buf[j],buf[prev],(float)(delay-n)));
+}
 
-    const int i0 = (int)rp;
-    const int i1 = (i0 + 1) & DELAY_MASK;
-    const float f = rp - (float)i0;
-    return sanitize(buf[i0] * (1.0f - f) + buf[i1] * f);
+// Event lengths are in reference ticks, independent of host block size and rate.
+static void failures(LosTT* s, const TapeProfile& p, float f, bool drop, bool snag, float pop) {
+    if (!drop) s->drop_count_l = s->drop_count_r = 0;
+    if (!snag) s->snag_count = 0;
+    s->clock += 48000. / s->sample_rate;
+    while (s->clock >= 1.) {
+        s->clock -= 1.;
+        auto dropout = [&](uint32_t& ticks, float& gain) {
+            if (ticks) --ticks;
+            else if (drop && random01(s) < p.dropout*f*.0043f) {
+                ticks = 8u + (uint32_t)(random01(s)*(3000.f+f*6000.f));
+                gain = .02f + random01(s)*.30f;
+                ++s->events;
+            }
+        };
+        dropout(s->drop_count_l,s->drop_target_l);
+        dropout(s->drop_count_r,s->drop_target_r);
+        if (s->snag_count) --s->snag_count;
+        else if (snag && random01(s) < p.snag*f*.00205f) {
+            s->snag_count = 8u + (uint32_t)(random01(s)*(300.f+f*2600.f));
+            s->snag_target = random01(s)*kSnag*f;
+            ++s->events;
+        }
+        if (s->crackle_count) --s->crackle_count;
+        else if (random01(s) < p.crackle*pop*f*.0026f) {
+            s->crackle_count = 3u + (uint32_t)(random01(s)*150.f);
+            s->crackle_env = .7f + random01(s)*.3f;
+            ++s->events;
+        }
+    }
+    s->snag_offset += ((s->snag_count ? s->snag_target : 0.f)-s->snag_offset)*s->snag_c;
+}
+
+static float geometric(float a,float b,float t) {
+    return t == 0.f ? a : a*expf(t*logf(b/a));
 }
 
 static inline float bits_quant(const float x, const int bits) {
@@ -257,8 +299,7 @@ static inline float bits_quant(const float x, const int bits) {
     }
     const int levels = 1 << (b - 1);
     const float c = clampf(x, -1.0f, 1.0f);
-    const float q = (c >= 0.0f) ? (c * (float)levels + 0.5f) : (c * (float)levels - 0.5f);
-    return floorf(q) / (float)levels;
+    return roundf(c * levels) / levels;
 }
 
 static inline float volume_gain(const float x) {
@@ -303,9 +344,9 @@ static inline float comp_gain(LosTT* self, const float in_abs, const float amoun
     const float atk = 0.0010f + amount * 0.015f;
     const float rel = 0.0002f + amount * 0.0032f;
     if (in_abs > self->comp_env) {
-        self->comp_env += (in_abs - self->comp_env) * atk;
+        self->comp_env += (in_abs - self->comp_env) * (atk * 48000.f * self->inv_sample_rate);
     } else {
-        self->comp_env += (in_abs - self->comp_env) * rel;
+        self->comp_env += (in_abs - self->comp_env) * (rel * 48000.f * self->inv_sample_rate);
     }
 
     const float threshold = 0.52f - amount * 0.30f;
@@ -327,20 +368,20 @@ static void morph_profile(const float model, TapeProfile* out) {
     const TapeProfile* a = &kProfiles[i];
     const TapeProfile* b = &kProfiles[j];
 
-    out->drive = lerpf(a->drive, b->drive, t);
+    out->drive = geometric(a->drive, b->drive, t);
     out->comp = lerpf(a->comp, b->comp, t);
-    out->lp_hz = lerpf(a->lp_hz, b->lp_hz, t);
-    out->hp_hz = lerpf(a->hp_hz, b->hp_hz, t);
+    out->lp_hz = geometric(a->lp_hz, b->lp_hz, t);
+    out->hp_hz = geometric(a->hp_hz, b->hp_hz, t);
     out->wow_ms = lerpf(a->wow_ms, b->wow_ms, t);
-    out->wow_rate = lerpf(a->wow_rate, b->wow_rate, t);
+    out->wow_rate = geometric(a->wow_rate, b->wow_rate, t);
     out->flutter_ms = lerpf(a->flutter_ms, b->flutter_ms, t);
-    out->flutter_rate = lerpf(a->flutter_rate, b->flutter_rate, t);
-    out->hiss = lerpf(a->hiss, b->hiss, t);
-    out->mech = lerpf(a->mech, b->mech, t);
+    out->flutter_rate = geometric(a->flutter_rate, b->flutter_rate, t);
+    out->hiss = geometric(a->hiss, b->hiss, t);
+    out->mech = geometric(a->mech, b->mech, t);
     out->dropout = lerpf(a->dropout, b->dropout, t);
     out->snag = lerpf(a->snag, b->snag, t);
     out->crackle = lerpf(a->crackle, b->crackle, t);
-    out->width = lerpf(a->width, b->width, t);
+    out->width = geometric(a->width, b->width, t);
     out->crush = lerpf(a->crush, b->crush, t);
 }
 
@@ -376,8 +417,12 @@ static inline int is_bool_control(const int c) {
 }
 
 static void reset_state(LosTT* self) {
-    memset(self->delay_l, 0, sizeof(self->delay_l));
-    memset(self->delay_r, 0, sizeof(self->delay_r));
+    memset(self->delay_l, 0, 2ull*self->size*sizeof(float));
+    self->dry_hp_l = self->dry_hp_r = self->dry_lp_l = self->dry_lp_r = 0;
+    self->lag = self->clock = self->returning = self->snag_target = 0;
+    self->last_model = -1;
+    self->limited = self->events = 0;
+    self->event_rng = 0x7BADB002u;
     self->write_idx = 0;
 
     self->wow_value = 0.0f;
@@ -440,6 +485,31 @@ static LV2_Handle instantiate(const LV2_Descriptor* descriptor,
 
     self->sample_rate = (rate > 1000.0) ? rate : 48000.0;
     self->inv_sample_rate = 1.0f / (float)self->sample_rate;
+    float wow = 0, flutter = 0;
+    for (const auto& p : kProfiles) {
+        wow = fmaxf(wow,p.wow_ms);
+        flutter = fmaxf(flutter,p.flutter_ms);
+    }
+    // Both signs of modulation, positive snag, one full brake plus return,
+    // two interpolation neighbours. No allocation inside run().
+    const double center = ceil(((wow+flutter)*.001 + kSide)*self->sample_rate)+1;
+    const double length = center*2 + ceil((kSnag+kBrakeMin+kBrakeRange+kReturn)*self->sample_rate)+4;
+    if (!(length <= UINT32_MAX && length <= SIZE_MAX/(2*sizeof(float)))) {
+        free(self);
+        return NULL;
+    }
+    self->size = (uint32_t)length;
+    self->center = (uint32_t)center;
+    self->delay_l = (float*)calloc(self->size,2*sizeof(float));
+    if (!self->delay_l) { free(self); return NULL; }
+    self->delay_r = self->delay_l+self->size;
+    auto blend = [rate=self->sample_rate](double a){return (float)(1.-pow(1.-a,48000./rate));};
+    self->wow_c = blend(.0007);
+    self->flutter_c = blend(.015);
+    self->snag_c = blend(.0008);
+    self->drop_c = blend(.06);
+    self->recover_c = blend(.003);
+    self->crack_c = 1.f-blend(.16);
     reset_state(self);
     return (LV2_Handle)self;
 }
@@ -502,8 +572,11 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             }
         }
 
-        TapeProfile p;
-        morph_profile(self->smooth[CTRL_MODEL], &p);
+        if (self->last_model != self->smooth[CTRL_MODEL]) {
+            self->last_model = self->smooth[CTRL_MODEL];
+            morph_profile(self->last_model, &self->profile);
+        }
+        const TapeProfile& p = self->profile;
 
         const float wow = self->smooth[CTRL_WOW];
         const float flutter = self->smooth[CTRL_FLUTTER];
@@ -534,21 +607,29 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             }
         }
 
-        const float stop_amt = (aux_mode == 0) ? aux_env : 0.0f;
-        const float target_transport = 1.0f - stop_amt * 0.95f;
-        self->transport += (target_transport - self->transport) * 0.0008f;
-        const float transport = clampf(self->transport, 0.04f, 1.0f);
-
-        float in_l = sanitize(self->in_l[i]);
-        float in_r = sanitize(self->in_r[i]);
-
+        // Integrate lost distance. Lock the duration on press. A short
+        // crossfade finishes before another brake can start.
+        const bool stop = aux_mode == 0 && aux_target > 0;
+        if (stop && self->returning == 0) {
+            if (self->transport == 1)
+                self->brake_step = self->inv_sample_rate/(kBrakeMin+kBrakeRange*self->smooth[CTRL_AUX_ONSET]);
+            if (self->transport > 0) {
+                self->transport = fmaxf(0,self->transport-self->brake_step);
+                self->lag += 1.-self->transport;
+            }
+        } else if (self->transport < 1) {
+            self->returning += self->inv_sample_rate/kReturn;
+            self->lag += 1.-self->transport;
+            if (self->returning >= 1) {
+                self->returning = 0;
+                self->lag = 0;
+                self->transport = 1;
+            }
+        }
+        const float transport = self->transport;
+        const float fade = self->returning;
         const float pre_gain = input_gain_mode(gain_mode);
-        in_l *= pre_gain;
-        in_r *= pre_gain;
-
         const float sat_drive = (0.75f + saturate * 3.4f) * p.drive;
-        float sat_l = soft_sat(in_l * sat_drive);
-        float sat_r = soft_sat(in_r * sat_drive);
 
         if (self->wow_count == 0u) {
             const float sec = 0.05f + (1.2f / (0.15f + p.wow_rate * (0.5f + wow * 2.0f)));
@@ -559,7 +640,7 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             self->wow_target = lcg_noise(self);
         }
         self->wow_count--;
-        self->wow_value += (self->wow_target - self->wow_value) * 0.0007f;
+        self->wow_value += (self->wow_target - self->wow_value) * self->wow_c;
 
         if (self->flutter_count == 0u) {
             const float sec = 0.005f + (0.11f / (0.3f + p.flutter_rate * (0.5f + flutter * 2.2f)));
@@ -570,43 +651,25 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             self->flutter_target = lcg_noise(self);
         }
         self->flutter_count--;
-        self->flutter_value += (self->flutter_target - self->flutter_value) * 0.015f;
+        self->flutter_value += (self->flutter_target - self->flutter_value) * self->flutter_c;
 
-        if (self->snag_count == 0u && !snag_byp) {
-            const float p_snag = p.snag * (0.00005f + failure * 0.0020f);
-            if (fabsf(lcg_noise(self)) < p_snag) {
-                self->snag_count = 8u + (uint32_t)(fabsf(lcg_noise(self)) * (300.0f + failure * 2600.0f));
-                self->snag_offset = lcg_noise(self) * (80.0f + failure * 2400.0f);
-            }
-        }
-        if (self->snag_count > 0u) {
-            self->snag_count--;
-            self->snag_offset *= 0.988f;
-        } else {
-            self->snag_offset *= 0.95f;
-        }
-
-        const float wow_depth = p.wow_ms * (0.15f + wow * 1.9f) * (0.35f + failure) * 0.001f * (float)self->sample_rate;
-        const float flutter_depth = p.flutter_ms * (0.10f + flutter * 1.9f) * (0.30f + failure) * 0.001f * (float)self->sample_rate;
-
-        float delay_mod = self->wow_value * wow_depth + self->flutter_value * flutter_depth;
-        delay_mod *= transport;
-        if (!snag_byp) {
-            delay_mod += self->snag_offset;
-        }
-        delay_mod += lcg_noise(self) * (0.03f + failure * 0.20f);
-
-        const float base_delay = 8.0f + (1.0f - transport) * 2600.0f + failure * 14.0f;
-        const float dly_l = base_delay + delay_mod;
-        const float dly_r = base_delay - delay_mod;
-
-        self->delay_l[self->write_idx] = sat_l;
-        self->delay_r[self->write_idx] = sat_r;
-
-        float wet_l = read_delay(self->delay_l, self->write_idx, dly_l);
-        float wet_r = read_delay(self->delay_r, self->write_idx, dly_r);
-
-        self->write_idx = wrap_inc(self->write_idx);
+        failures(self,p,failure,!drop_byp,!snag_byp,self->smooth[CTRL_CRINKLE_POP_LEVEL]);
+        const float stereo = spread*failure;
+        const float movement = (p.wow_ms*wow*self->wow_value + p.flutter_ms*flutter*self->flutter_value)*.001f;
+        const float offset = stereo*kSide*self->flutter_value;
+        self->delay_l[self->write_idx] = sanitize(self->in_l[i]);
+        self->delay_r[self->write_idx] = sanitize(self->in_r[i]);
+        auto head = [&](const float* buf,float side) {
+            const double live = self->center + (movement+side+self->snag_offset)*self->sample_rate;
+            float v = transport > 0 ? read_delay(self,buf,live+self->lag) : 0;
+            if (fade > 0) v = lerpf(v,read_delay(self,buf,live),fade);
+            return soft_sat(v*sat_drive*pre_gain);
+        };
+        float wet_l = head(self->delay_l,offset);
+        float wet_r = head(self->delay_r,-offset);
+        float dry_l = read_delay(self,self->delay_l,self->center);
+        float dry_r = read_delay(self,self->delay_r,self->center);
+        if (++self->write_idx == self->size) self->write_idx = 0;
 
         const float hp_hz = p.hp_hz + failure * 240.0f;
         const float lp_hz = p.lp_hz - failure * 1300.0f;
@@ -661,60 +724,24 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             mech = 0.0f;
         }
 
-        if (self->crackle_count == 0u) {
-            const float crackle_prob = p.crackle * self->smooth[CTRL_CRINKLE_POP_LEVEL] * (0.0001f + failure * 0.0025f);
-            if (fabsf(lcg_noise(self)) < crackle_prob) {
-                self->crackle_count = 3u + (uint32_t)(fabsf(lcg_noise(self)) * 150.0f);
-                self->crackle_env = 0.7f + fabsf(lcg_noise(self)) * 0.3f;
-            }
-        }
         float crack = 0.0f;
         if (self->crackle_count > 0u) {
             crack = lcg_noise(self) * self->crackle_env;
-            self->crackle_env *= 0.84f;
-            self->crackle_count--;
+            self->crackle_env *= self->crack_c;
         }
-        crack *= self->smooth[CTRL_CRINKLE_POP_LEVEL] * (0.3f + failure);
+        crack *= noise_gain * self->smooth[CTRL_CRINKLE_POP_LEVEL] * (0.3f + failure);
 
         wet_l += self->hiss_lp_l * hiss_amt + mech + crack;
         wet_r += self->hiss_lp_r * hiss_amt + mech + crack;
 
-        if (!drop_byp) {
-            if (self->drop_count_l == 0u) {
-                const float pd = p.dropout * (0.0001f + failure * 0.0042f);
-                if (fabsf(lcg_noise(self)) < pd) {
-                    self->drop_count_l = 8u + (uint32_t)(fabsf(lcg_noise(self)) * (3000.0f + failure * 6000.0f));
-                    self->drop_target_l = 0.02f + fabsf(lcg_noise(self)) * 0.30f;
-                }
-            }
-            if (self->drop_count_r == 0u) {
-                const float pd = p.dropout * (0.0001f + (failure + spread * 0.25f) * 0.0042f);
-                if (fabsf(lcg_noise(self)) < pd) {
-                    self->drop_count_r = 8u + (uint32_t)(fabsf(lcg_noise(self)) * (3000.0f + failure * 6000.0f));
-                    self->drop_target_r = 0.02f + fabsf(lcg_noise(self)) * 0.30f;
-                }
-            }
-        } else {
-            self->drop_count_l = 0u;
-            self->drop_count_r = 0u;
-        }
-
-        if (self->drop_count_l > 0u) {
-            self->drop_count_l--;
-            self->drop_gain_l += (self->drop_target_l - self->drop_gain_l) * 0.06f;
-        } else {
-            self->drop_gain_l += (1.0f - self->drop_gain_l) * 0.003f;
-        }
-
-        if (self->drop_count_r > 0u) {
-            self->drop_count_r--;
-            self->drop_gain_r += (self->drop_target_r - self->drop_gain_r) * 0.06f;
-        } else {
-            self->drop_gain_r += (1.0f - self->drop_gain_r) * 0.003f;
-        }
-
+        auto recover = [&](float& g, uint32_t ticks, float target) {
+            g += ticks ? (target-g)*self->drop_c : (1.f-g)*self->recover_c;
+        };
+        recover(self->drop_gain_l,self->drop_count_l,self->drop_target_l);
+        recover(self->drop_gain_r,self->drop_count_r,self->drop_target_r);
+        const float right_gain = lerpf(self->drop_gain_l,self->drop_gain_r,stereo);
         wet_l *= self->drop_gain_l;
-        wet_r *= self->drop_gain_r;
+        wet_r *= right_gain;
 
         const float crush_amt = clampf(p.crush, 0.0f, 1.0f);
         if (crush_amt > 0.0001f) {
@@ -727,32 +754,31 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             } else {
                 self->crush_count--;
             }
-            wet_l = self->crush_hold_l;
-            wet_r = self->crush_hold_r;
+            // Keep the unquantized component at low levels and ease into
+            // the stepped converter as Model moves between profiles.
+            wet_l = lerpf(wet_l,self->crush_hold_l,crush_amt);
+            wet_r = lerpf(wet_r,self->crush_hold_r,crush_amt);
         } else {
             self->crush_count = 0u;
         }
 
-        const float width = clampf(p.width * (0.45f + spread * 1.3f), 0.0f, 1.8f);
+        const float width = clampf(p.width * (1.f + stereo*.75f), 0.0f, 1.8f);
         const float mid = 0.5f * (wet_l + wet_r);
         const float side = 0.5f * (wet_l - wet_r) * width;
         wet_l = mid + side;
         wet_r = mid - side;
 
-        float dry_l = sanitize(self->in_l[i]);
-        float dry_r = sanitize(self->in_r[i]);
-
         if (dry_type) {
             float dsl = soft_sat(dry_l * sat_drive);
             float dsr = soft_sat(dry_r * sat_drive);
 
-            float dml = hp_process(&self->hp_l, dsl, hp_c);
-            float dmr = hp_process(&self->hp_r, dsr, hp_c);
-            dml = lp_process(&self->lp_l, dml, lp_c);
-            dmr = lp_process(&self->lp_r, dmr, lp_c);
+            float dml = hp_process(&self->dry_hp_l, dsl, hp_c);
+            float dmr = hp_process(&self->dry_hp_r, dsr, hp_c);
+            dml = lp_process(&self->dry_lp_l, dml, lp_c);
+            dmr = lp_process(&self->dry_lp_r, dmr, lp_c);
 
             dml *= self->drop_gain_l;
-            dmr *= self->drop_gain_r;
+            dmr *= right_gain;
 
             dml += self->hiss_lp_l * hiss_amt + mech + crack;
             dmr += self->hiss_lp_r * hiss_amt + mech + crack;
@@ -761,7 +787,7 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             dry_r = dmr;
         }
 
-        const float wet_gain = volume_gain(self->smooth[CTRL_VOLUME]) * powf(transport, 0.35f);
+        const float wet_gain = volume_gain(self->smooth[CTRL_VOLUME]) * lerpf(sqrtf(transport),1.f,fade);
         wet_l = soft_sat(wet_l * wet_gain * 1.20f);
         wet_r = soft_sat(wet_r * wet_gain * 1.20f);
 
@@ -782,6 +808,7 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
 }
 
 static void cleanup(LV2_Handle instance) {
+    if (instance) free(((LosTT*)instance)->delay_l);
     free(instance);
 }
 
