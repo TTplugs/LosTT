@@ -117,6 +117,8 @@ typedef struct {
     float brake_step, returning, snag_target, dry_hp_l, dry_hp_r, dry_lp_l, dry_lp_r;
     float wow_c, flutter_c, snag_c, drop_c, recover_c, crack_c;
     TapeProfile profile;
+    // Log ratios depend only on adjacent profiles. Prepare them off the audio path.
+    TapeProfile log_ratios[sizeof(kProfiles)/sizeof(kProfiles[0])];
     float last_model;
     uint32_t write_idx;
 
@@ -285,8 +287,8 @@ static void failures(LosTT* s, const TapeProfile& p, float f, bool drop, bool sn
     s->snag_offset += ((s->snag_count ? s->snag_target : 0.f)-s->snag_offset)*s->snag_c;
 }
 
-static float geometric(float a,float b,float t) {
-    return t == 0.f ? a : a*expf(t*logf(b/a));
+static float geometric(float a,float log_ratio,float t) {
+    return t == 0.f ? a : a*expf(t*log_ratio);
 }
 
 static inline float bits_quant(const float x, const int bits) {
@@ -354,7 +356,7 @@ static inline float comp_gain(LosTT* self, const float in_abs, const float amoun
     return 1.0f / (1.0f + over * (1.2f + amount * 4.5f));
 }
 
-static void morph_profile(const float model, TapeProfile* out) {
+static void morph_profile(const float model, TapeProfile* out, const TapeProfile* ratios) {
     const float x = clampf(model, 0.0f, 11.0f);
     int i = (int)floorf(x);
     if (i < 0) {
@@ -368,20 +370,20 @@ static void morph_profile(const float model, TapeProfile* out) {
     const TapeProfile* a = &kProfiles[i];
     const TapeProfile* b = &kProfiles[j];
 
-    out->drive = geometric(a->drive, b->drive, t);
+    out->drive = geometric(a->drive, ratios[i].drive, t);
     out->comp = lerpf(a->comp, b->comp, t);
-    out->lp_hz = geometric(a->lp_hz, b->lp_hz, t);
-    out->hp_hz = geometric(a->hp_hz, b->hp_hz, t);
+    out->lp_hz = geometric(a->lp_hz, ratios[i].lp_hz, t);
+    out->hp_hz = geometric(a->hp_hz, ratios[i].hp_hz, t);
     out->wow_ms = lerpf(a->wow_ms, b->wow_ms, t);
-    out->wow_rate = geometric(a->wow_rate, b->wow_rate, t);
+    out->wow_rate = geometric(a->wow_rate, ratios[i].wow_rate, t);
     out->flutter_ms = lerpf(a->flutter_ms, b->flutter_ms, t);
-    out->flutter_rate = geometric(a->flutter_rate, b->flutter_rate, t);
-    out->hiss = geometric(a->hiss, b->hiss, t);
-    out->mech = geometric(a->mech, b->mech, t);
+    out->flutter_rate = geometric(a->flutter_rate, ratios[i].flutter_rate, t);
+    out->hiss = geometric(a->hiss, ratios[i].hiss, t);
+    out->mech = geometric(a->mech, ratios[i].mech, t);
     out->dropout = lerpf(a->dropout, b->dropout, t);
     out->snag = lerpf(a->snag, b->snag, t);
     out->crackle = lerpf(a->crackle, b->crackle, t);
-    out->width = geometric(a->width, b->width, t);
+    out->width = geometric(a->width, ratios[i].width, t);
     out->crush = lerpf(a->crush, b->crush, t);
 }
 
@@ -486,6 +488,19 @@ static LV2_Handle instantiate(const LV2_Descriptor* descriptor,
     self->sample_rate = (rate > 1000.0) ? rate : 48000.0;
     self->inv_sample_rate = 1.0f / (float)self->sample_rate;
     float wow = 0, flutter = 0;
+    for (unsigned i=0; i+1<sizeof(kProfiles)/sizeof(kProfiles[0]); ++i) {
+        const auto& a = kProfiles[i];
+        const auto& b = kProfiles[i+1];
+        auto& r = self->log_ratios[i];
+        r.drive = logf(b.drive/a.drive);
+        r.lp_hz = logf(b.lp_hz/a.lp_hz);
+        r.hp_hz = logf(b.hp_hz/a.hp_hz);
+        r.wow_rate = logf(b.wow_rate/a.wow_rate);
+        r.flutter_rate = logf(b.flutter_rate/a.flutter_rate);
+        r.hiss = logf(b.hiss/a.hiss);
+        r.mech = logf(b.mech/a.mech);
+        r.width = logf(b.width/a.width);
+    }
     for (const auto& p : kProfiles) {
         wow = fmaxf(wow,p.wow_ms);
         flutter = fmaxf(flutter,p.flutter_ms);
@@ -552,6 +567,16 @@ static void activate(LV2_Handle instance) {
     reset_state(self);
 }
 
+// Keep the intermediate rounding used by the R1 ARM64 binary.
+static inline float rounded_product(float x) {
+#if defined(__GNUC__) && __GNUC__ >= 12 && !defined(__clang__)
+    return __builtin_assoc_barrier(x);
+#else
+    volatile float value = x;
+    return value;
+#endif
+}
+
 static void run(LV2_Handle instance, uint32_t n_samples) {
     LosTT* self = (LosTT*)instance;
     if (!self || !self->in_l || !self->in_r || !self->out_l || !self->out_r) {
@@ -563,18 +588,31 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
     const float smooth_coeff = expf(-1.0f / (0.012f * (float)self->sample_rate));
     const float smooth_blend = 1.0f - smooth_coeff;
 
+    // LV2 controls are constant within a block. Skip only exact fixed
+    // points of the original recurrence, even if they differ from target.
+    if (!n_samples) return;
+    unsigned moving[CTRL_COUNT], count = 0;
+    for (unsigned c = 0; c < CTRL_COUNT; ++c) {
+        float& v = self->smooth[c];
+        if (is_bool_control(c)) v = self->target[c];
+        else if (v + (self->target[c] - v) * smooth_blend != v)
+            moving[count++] = c;
+    }
+    const bool drop_byp = self->smooth[CTRL_DROP_BYPASS] > .5f;
+    const bool snag_byp = self->smooth[CTRL_SNAG_BYPASS] > .5f;
+    const bool hum_byp = self->smooth[CTRL_HUM_BYPASS] > .5f;
+    const float aux_target = self->smooth[CTRL_AUX_ACTIVE] > .5f ? 1.f : 0.f;
+    float last_onset = -1.f, aux_blend = 0.f;
+    float last_hp = 0.f, last_lp = 0.f, hp_c = 0.f, lp_c = 0.f;
     for (uint32_t i = 0; i < n_samples; ++i) {
-        for (int c = 0; c < CTRL_COUNT; ++c) {
-            if (is_bool_control(c)) {
-                self->smooth[c] = self->target[c];
-            } else {
-                self->smooth[c] += (self->target[c] - self->smooth[c]) * smooth_blend;
-            }
+        for (unsigned j = 0; j < count; ++j) {
+            unsigned c = moving[j];
+            self->smooth[c] += (self->target[c] - self->smooth[c]) * smooth_blend;
         }
 
         if (self->last_model != self->smooth[CTRL_MODEL]) {
             self->last_model = self->smooth[CTRL_MODEL];
-            morph_profile(self->last_model, &self->profile);
+            morph_profile(self->last_model, &self->profile, self->log_ratios);
         }
         const TapeProfile& p = self->profile;
 
@@ -589,15 +627,14 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
         const int aux_mode = select3(self->smooth[CTRL_AUX_MODE]);
         const int gain_mode = select3(self->smooth[CTRL_INPUT_GAIN_MODE]);
 
-        const int drop_byp = (self->smooth[CTRL_DROP_BYPASS] > 0.5f) ? 1 : 0;
-        const int snag_byp = (self->smooth[CTRL_SNAG_BYPASS] > 0.5f) ? 1 : 0;
-        const int hum_byp = (self->smooth[CTRL_HUM_BYPASS] > 0.5f) ? 1 : 0;
         const int dry_type = (self->smooth[CTRL_DRY_TYPE] > 0.5f) ? 1 : 0;
 
-        const float aux_target = (self->smooth[CTRL_AUX_ACTIVE] > 0.5f) ? 1.0f : 0.0f;
-        const float aux_onset_s = 0.001f + self->smooth[CTRL_AUX_ONSET] * 1.6f;
-        const float aux_coeff = expf(-1.0f / (aux_onset_s * (float)self->sample_rate));
-        const float aux_blend = 1.0f - aux_coeff;
+        const float onset = self->smooth[CTRL_AUX_ONSET];
+        if (onset != last_onset) {
+            const float sec = 0.001f + rounded_product(onset * 1.6f);
+            aux_blend = 1.f - expf(-1.f / (sec * (float)self->sample_rate));
+            last_onset = onset;
+        }
         self->aux_env += (aux_target - self->aux_env) * aux_blend;
         const float aux_env = clampf(self->aux_env, 0.0f, 1.0f);
 
@@ -612,7 +649,7 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
         const bool stop = aux_mode == 0 && aux_target > 0;
         if (stop && self->returning == 0) {
             if (self->transport == 1)
-                self->brake_step = self->inv_sample_rate/(kBrakeMin+kBrakeRange*self->smooth[CTRL_AUX_ONSET]);
+                self->brake_step = self->inv_sample_rate/(kBrakeMin+rounded_product(kBrakeRange*onset));
             if (self->transport > 0) {
                 self->transport = fmaxf(0,self->transport-self->brake_step);
                 self->lag += 1.-self->transport;
@@ -667,14 +704,22 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
         };
         float wet_l = head(self->delay_l,offset);
         float wet_r = head(self->delay_r,-offset);
-        float dry_l = read_delay(self,self->delay_l,self->center);
-        float dry_r = read_delay(self,self->delay_r,self->center);
+        float dry_l = 0.f, dry_r = 0.f;
+        // The coloured dry path has filter memory even when muted.
+        if (dry_mode || dry_type) {
+            dry_l = read_delay(self,self->delay_l,self->center);
+            dry_r = read_delay(self,self->delay_r,self->center);
+        }
         if (++self->write_idx == self->size) self->write_idx = 0;
 
         const float hp_hz = p.hp_hz + failure * 240.0f;
         const float lp_hz = p.lp_hz - failure * 1300.0f;
-        const float hp_c = one_pole_coeff(hp_hz, (float)self->sample_rate);
-        const float lp_c = one_pole_coeff(lp_hz, (float)self->sample_rate);
+        if (!i || hp_hz != last_hp || lp_hz != last_lp) {
+            hp_c = one_pole_coeff(hp_hz, (float)self->sample_rate);
+            lp_c = one_pole_coeff(lp_hz, (float)self->sample_rate);
+            last_hp = hp_hz;
+            last_lp = lp_hz;
+        }
 
         float model_l = hp_process(&self->hp_l, wet_l, hp_c);
         float model_r = hp_process(&self->hp_r, wet_r, hp_c);
@@ -713,15 +758,17 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
             self->hum_phase2 -= 1.0f;
         }
 
-        float hum = (sinf(TWO_PI * self->hum_phase1) * 0.75f + sinf(TWO_PI * self->hum_phase2) * 0.25f);
         float vcr_noise = lcg_noise(self);
         self->mech_lp += (vcr_noise - self->mech_lp) * 0.045f;
         vcr_noise = vcr_noise - self->mech_lp;
 
         const float hum_mix = clampf((mech_type + 1.0f) * 0.5f, 0.0f, 1.0f);
-        float mech = lerpf(vcr_noise, hum, hum_mix) * mech_amt;
-        if (hum_byp) {
-            mech = 0.0f;
+        // Keep both phase accumulators, noise state and RNG running.
+        float mech = 0.f;
+        if (!hum_byp && mech_amt != 0.f) {
+            const float hum = rounded_product(sinf(TWO_PI * self->hum_phase1) * 0.75f)
+                            + sinf(TWO_PI * self->hum_phase2) * 0.25f;
+            mech = lerpf(vcr_noise, hum, hum_mix) * mech_amt;
         }
 
         float crack = 0.0f;
@@ -745,9 +792,9 @@ static void run(LV2_Handle instance, uint32_t n_samples) {
 
         const float crush_amt = clampf(p.crush, 0.0f, 1.0f);
         if (crush_amt > 0.0001f) {
-            const int bits = 16 - (int)(crush_amt * 12.0f);
-            const uint32_t hold_n = 1u + (uint32_t)(crush_amt * 62.0f);
             if (self->crush_count == 0u) {
+                const int bits = 16 - (int)(crush_amt * 12.0f);
+                const uint32_t hold_n = 1u + (uint32_t)(crush_amt * 62.0f);
                 self->crush_hold_l = bits_quant(wet_l, bits);
                 self->crush_hold_r = bits_quant(wet_r, bits);
                 self->crush_count = hold_n;

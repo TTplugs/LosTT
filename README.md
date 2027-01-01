@@ -4,6 +4,14 @@ Blend twelve tape colour profiles and adjust the stereo spread of speed fluctuat
 
 [Panel and listening guide](docs/LosTT.md) · [R1 measurements](docs/LosTT-resultados.txt)
 
+## S2400 CPU1
+
+**[Download LosTT for ARM64](https://github.com/TTplugs/LosTT/releases/download/s2400-cpu1/LosTT-S2400-CPU1-ARM64.zip)**
+
+The processor caches filter and envelope coefficients and skips redundant smoothing and hum calculations while preserving phase and the noise sequence.
+
+The ARM64 builds matched the previous release bit for bit in the audio tests at 44.1 and 48 kHz under QEMU. Actual CPU savings depend on the project and have not been measured on the S2400 DSP card.
+
 ## Build and install
 
 On ARM64 Linux, install GNU Make, GCC, G++, pkg-config and the LV2 development headers. Run the following command from a clean checkout.
