@@ -1,19 +1,19 @@
-# LosTT · R1 para S2400
+# LosTT · R1 for S2400
 
-Coloración de cinta con interpolación entre doce perfiles y control de la separación estéreo de las fluctuaciones.
+Blend twelve tape profiles and control the stereo spread of speed fluctuations.
 
-[Compilación e instalación](../README.md) · [Mediciones R1](LosTT-resultados.txt)
+[Build and installation](../README.md) · [Measurements R1](LosTT-resultados.txt)
 
-## Qué probar
+## Listening test
 
-1. Usa una señal mono en ambos canales. Pon Noise, Fail, Dry, Wow y Flut a cero. Recorre Model de 0 a 11, incluidas las posiciones intermedias. Sube Sat por pasos y compara a volumen igualado. Digital conserva una parte de la señal sin cuantizar.
-2. Prueba el perfil 7 con una nota sostenida. Pon AuxMod en 0, Onset en 0,20 y Dry en 0. Mantén AuxOn más de medio segundo y suéltalo. Debes oír una caída de afinación hasta el silencio y una vuelta breve a la señal actual. Con Dry activado se mantiene la vía seca. La frenada dura entre 12 y 1612 ms según Onset. El fundido de vuelta dura 12 ms.
-3. En el perfil 6 sube Wow, Flut y Fail. Compara Spread a cero y al máximo en estéreo y al sumar a mono. Con Noise apagado y Spread a cero las dos salidas deben coincidir para la misma entrada mono. Prueba DropBy y SnagBy por separado.
-4. Escucha Dry a 1 y 2 con ambas posiciones de DryTyp. El camino seco lleva la misma demora nominal que el procesado, unas 7,1 ms (341 muestras a 48 kHz y 314 a 44,1 kHz). Tenlo en cuenta si mezclas en paralelo con una pista externa. La modulación aporta variación adicional.
+1. Feed the same mono signal to both inputs. Zero Noise, Fail, Dry, Wow and Flut. Sweep Model from 0 to 11, including intermediate positions. Raise Sat in steps and compare at matched levels. Digital keeps part of the signal unquantised.
+2. Hold a note on profile 7. Set AuxMod to 0, Onset to 0.20 and Dry to 0. Hold AuxOn for over half a second and release. Pitch should fall to silence, then quickly return to live audio. Enabling Dry keeps the dry signal audible. Onset sets braking time from 12 to 1612 ms. The return fade takes 12 ms.
+3. On profile 6, raise Wow, Flut and Fail. Compare Spread at zero and maximum in stereo and summed to mono. With Noise off and Spread at zero, identical mono inputs should give identical outputs. Test DropBy and SnagBy separately.
+4. Compare Dry at 1 and 2 with both DryTyp settings. Dry and processed paths share about 7.1 ms of nominal delay (341 samples at 48 kHz or 314 at 44.1 kHz). Allow for this when mixing in parallel with another track. Modulation adds further variation.
 
 ## Panel
 
-| Página | A | B | C | D |
+| Page | A | B | C | D |
 |---|---|---|---|---|
 | 1 | Model | Wow | Flut | Sat |
 | 2 | Fail | Vol | Dry | Noise |
@@ -22,12 +22,14 @@ Coloración de cinta con interpolación entre doce perfiles y control de la sepa
 | 5 | Hiss | Mech | MechTy | Pop |
 | 6 | InMode | — | — | — |
 
-## Diseño y comprobaciones
+## Design and verification
 
-Se mantienen los perfiles de [LosTT original](https://github.com/TTplugs/LosTT/tree/63067e37005fe8125482e927d78ffb4d30e0703d). Frecuencias y ganancias positivas interpoladas en escala logarítmica, saturación tras la lectura, compresión enlazada y filtros independientes para DryTyp. Wow y Flut comparten transporte. Spread actúa con Fail. Los eventos aleatorios usan un reloj de referencia de 48 kHz independiente del ruido. El búfer estéreo ocupa 648 952 bytes a 48 kHz. La reserva se realiza al crear la instancia.
+R1 retains the original profiles. It interpolates positive frequencies and gains logarithmically, applies saturation after playback, links compression and uses independent DryTyp filters. Wow and Flut share the transport. Spread interacts with Fail. Random events run on a 48 kHz reference clock independent of noise. The stereo buffer uses 648,952 bytes at 48 kHz, allocated at instantiation.
 
-Dos compilaciones idénticas para Linux ARM64. Pruebas en QEMU a 44,1 y 48 kHz. Se comprobaron los 21 mandos, la salida finita, la señal mono y los 23 puntos de Model. El procesado en el mismo búfer coincidió con el separado a 48 kHz. Con tono de 1 kHz y ventanas de 40 ms se midieron 40, 38, 21, 4 y 40 cruces ascendentes antes, durante y después de Stop. El pico en la parada sostenida fue cero. En la copia instrumentada, 165 eventos por frecuencia en el recorrido de dos segundos con la misma semilla y cero lecturas limitadas. Se comprobó el fallo de las dos reservas y la recuperación.
+Two Linux ARM64 builds were identical. QEMU checks at 44.1 and 48 kHz covered all 21 controls, finite output, mono input and 23 Model positions. In-place processing matched separate buffers at 48 kHz. A 1 kHz tone produced 40, 38, 21, 4 and 40 rising zero crossings in 40 ms windows before, during and after Stop. Peak level was zero at a full stop. An instrumented build logged 165 events per rate over two seconds with the same seed and no clamped reads. Both allocation failures and recovery were checked.
 
-En [el registro de medidas](LosTT-resultados.txt), PROFILE indica frecuencia de muestreo, Model, ganancias RMS en dB a 100 Hz, 1 kHz y 8 kHz con amplitud 0,005 y relación porcentual entre residuo y fundamental a 1 kHz con amplitud 0,6. Incluye los efectos de la reducción digital. Los contadores EVENT y MEMTEST proceden de pruebas instrumentadas aparte.
+In the [measurement log](LosTT-resultados.txt), PROFILE lists sample rate, Model, RMS gain in dB at 100 Hz, 1 kHz and 8 kHz at amplitude 0.005, then the residual as a percentage of the fundamental at 1 kHz and amplitude 0.6. This includes digital reduction. EVENT and MEMTEST come from separate instrumented checks.
 
-Los perfiles son aproximaciones creativas. Falta calibrar con capturas del pedal y comprobar la carga de CPU, el sonido y el panel en la S2400 física.
+These profiles are creative approximations awaiting calibration against pedal recordings. Sound, panel layout and CPU use still need checking on the S2400.
+
+Base revision [LosTT original](https://github.com/TTplugs/LosTT/tree/63067e37005fe8125482e927d78ffb4d30e0703d).
